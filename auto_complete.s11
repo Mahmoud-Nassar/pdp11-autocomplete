@@ -1,0 +1,1492 @@
+;====================================================================
+; SENTENCE BUILDER WITH DICTIONARY SUGGESTIONS  (PDP-11)
+;
+; The user enters the number of words and a time limit in seconds,
+; then types a sentence word by word:
+;   SPACE  end the current word and add it to the sentence
+;   !      ask for suggestions from the dictionary
+;   .      finish the sentence
+; The program also ends when all words are typed or time runs out.
+;
+; Interrupts: keyboard (kbdISR -> IOT -> keyTrap) and clock (clockISR).
+;
+; Conventions
+;   - Words and the sentence are strings terminated by '@'.
+;   - The dictionary is a linked list of nodes: .word string, next
+;   - Dict, X (max typing errors) and rate (clock ticks per second)
+;     are defined outside this file (see the test file).
+;   - The assembler keeps only 8 characters of a name, so every name
+;     here is at most 8 characters long.
+;
+; Main global variables
+;   wordsLft  words still to type      secsLft   seconds left
+;   wordBuf   word being typed         sentBuf   sentence so far
+;   wordPtr   start of current word    errCnt    typing errors allowed now
+;   inTyping  inYesNo  inEntSpc        which kind of input is expected
+;====================================================================
+
+tks=177560
+tkb=177562
+tps=177564
+tpb=177566
+cls=177546
+chQuest = 63.		; '?'
+chPeriod = 56		; '.'
+chDQuote = 42		; double quote
+chSQuote = 47		; single quote
+chPrompt = 76		; '>' prompt
+chCR = 13.		; carriage return
+chLF = 10.		; line feed
+chBS = 8.		; backspace
+chSpace = 40		; space
+chZero = 48.		; '0'
+chBang = 41		; '!'
+; --- IOT vector (priority 4) ---
+.=torg+20
+.word keyTrap
+.word 200
+
+; --- keyboard vector (priority 4) ---
+.=torg+60
+.word kbdISR
+.word 200
+
+; --- clock vector (priority 6) ---
+.=torg+100
+.word clockISR
+.word 300
+
+; --- program ---
+.=torg+2000
+
+;--------------------------------------------------------------------
+; MAIN: ask for the word count and the time limit
+;--------------------------------------------------------------------
+main:
+	mov #main,-(sp)	; initialise the stack
+	movb #35.,r2
+	mov #mAskLen,r1
+	jsr pc,printStr
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	jsr pc, newline
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	jsr pc,setPri0
+	bis #101,@#tks	; enable keyboard interrupts
+waitLen:
+	wait
+	br waitLen
+
+;--------------------------------------------------------------------
+; Ask for the number of seconds
+;--------------------------------------------------------------------
+askSecs:
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	jsr pc,newline
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	movb #53.,r2
+	mov #mAskSec,r1
+	jsr pc,printStr
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	jsr pc,newline
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	clr gotDigit
+waitSecs:
+	wait
+	br waitSecs
+
+;--------------------------------------------------------------------
+; Print the instructions and start the typing session
+;--------------------------------------------------------------------
+startMsg:
+	jsr pc,newline
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	movb #36.,r2
+	mov #mStart,r1
+	jsr pc,printStr
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	jsr pc,newline
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	movb #29.,r2
+	mov #mAssist,r1
+	jsr pc,printStr
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	jsr pc,newline
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	movb #'@,sentBuf
+	mov #wordBuf,r3
+	mov #1,firstWrd
+	mov r3,wordPtr
+newLine:
+	mov #chPrompt,@#tpb
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #1,inTyping
+	mov #chSpace,@#tpb
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	cmp #1,reShow
+	bne enClock
+	mov wordPtr,-(sp)
+	jsr pc,printWrd
+	tst (sp)+
+	mov #0,reShow
+enClock:
+	jsr pc,setPri0
+	mov #100,cls	; enable clock interrupts
+waitKey:
+	wait
+	br waitKey
+	halt
+
+;--------------------------------------------------------------------
+; nextWord: reset the flags and prompt for the next word
+; (finishes if no words are left)
+;--------------------------------------------------------------------
+nextWord:
+	cmp wordsLft,#0
+	bne resetFlg
+	jmp finish
+resetFlg:
+	mov #0,inYesNo
+	mov #1,inTyping
+	mov #0,gotDigit
+	mov #0,firstWrd
+	mov #0,sugFound
+	mov #2,lineLen
+	mov #0,reShow
+	mov r3,wordPtr
+	mov #0,inEntSpc
+	mov #0,errCnt
+	mov #0,cursorFl
+	incb @#tks	; re-enable the keyboard
+	jmp newLine
+
+;--------------------------------------------------------------------
+; addToSnt: append a word to the sentence and show the result
+; In: address of an @-terminated word, on the stack
+;--------------------------------------------------------------------
+addToSnt:
+	mov r3,-(sp)
+	mov r4,-(sp)
+	mov 6(sp),r4
+	mov #sentBuf,r3
+findEnd:
+	cmpb (r3),#'@
+	beq atSntEnd
+	tstb (r3)+
+	br findEnd
+atSntEnd:
+	cmp #1,firstWrd
+	beq copyChar
+	movb #' ,(r3)+
+copyChar:
+	movb (r4),(r3)
+	cmpb (r4),#'@
+	beq showAdd
+	tstb (r4)+
+	tstb (r3)+
+	br copyChar
+showAdd:
+	jsr pc,newline
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #chSQuote,@#tpb
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov 6(sp),-(sp)
+	jsr pc,printWrd
+	tst (sp)+
+	mov #chSQuote,@#tpb
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #26.,r2
+	mov #mAdded,r1
+	jsr pc,printStr
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	jsr pc,newline
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #17.,r2
+	mov #mSentIs,r1
+	jsr pc,printStr
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #sentBuf,-(sp)
+	jsr pc,printWrd
+	tst (sp)+
+	mov #chDQuote,tpb	; print the closing quote
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #chPeriod,tpb
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	jsr pc,newline
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #11.,r2
+	mov #mTimeLft,r1
+	jsr pc,printStr
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	jsr pc,printSec
+	mov #8.,r2
+	mov #mSeconds,r1
+	jsr pc,printStr
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	jsr pc,newline
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	jsr pc,newline
+	tstb @#tps	; wait for the printer
+	bpl .-4
+addDone:
+	mov (sp)+,r4
+	mov (sp)+,r3
+	rts pc
+
+;--------------------------------------------------------------------
+; ENTER pressed after the word count / after the time limit,
+; and the general ENTER handler
+;--------------------------------------------------------------------
+ent1st:
+	jsr pc,newline
+	incb entCount
+	add #12,sp
+	inc @#tks	; re-enable the keyboard
+	jmp askSecs
+ent2nd:
+	jsr pc,newline
+	incb entCount
+	add #12,sp
+	inc @#tks	; re-enable the keyboard
+	jmp startMsg
+onEnter:
+	cmp #0,entCount
+	beq ent1st
+	cmp #1,entCount
+	beq ent2nd
+	add #1,entCount
+	jmp trapRet
+
+;--------------------------------------------------------------------
+; readLen: build the word count from the typed digits (and backspace)
+; Each digit shifts the value left by 3 bits (octal)
+;--------------------------------------------------------------------
+readLen:
+	cmp @4(sp),#chBS
+	bne lenDigit
+	asr wordsLft
+	asr wordsLft
+	asr wordsLft
+	jmp chkBksp
+lenDigit:
+	cmp #0,gotDigit
+	beq lenFirst
+	asl wordsLft
+	asl wordsLft
+	asl wordsLft
+	mov @4(sp),r4
+	bic #170,r4	; keep the digit value
+	add r4,wordsLft
+	br echoChar
+lenFirst:
+	mov @4(sp),r4
+	bic #170,r4	; keep the digit value
+	mov #1,gotDigit
+	mov r4,wordsLft
+	br echoChar
+
+;--------------------------------------------------------------------
+; readSec: build the time limit in the same way
+;--------------------------------------------------------------------
+readSec:
+	cmp @4(sp),#chBS
+	bne secDigit
+	asr secsLft
+	asr secsLft
+	asr secsLft
+	jmp chkBksp
+secDigit:
+	cmp #0,gotDigit
+	beq secFirst
+	asl secsLft
+	asl secsLft
+	asl secsLft
+	mov @4(sp),r4
+	bic #170,r4	; keep the digit value
+	add r4,secsLft
+	br echoChar
+secFirst:
+	mov @4(sp),r4
+	bic #170,r4	; keep the digit value
+	mov #1,gotDigit
+	mov r4,secsLft
+	br echoChar
+
+;--------------------------------------------------------------------
+; printStr: print a fixed message
+; In: r1 = address, r2 = length. Ends at priority 0
+;--------------------------------------------------------------------
+printStr:
+	tstb @#tps	; wait for the printer
+	bpl printStr
+	movb (r1)+,@#tpb
+	sob r2,printStr	; next character
+	jsr pc,setPri0
+	rts pc
+
+;--------------------------------------------------------------------
+; onSpcEnt: after an exact suggestion, SPACE accepts it
+; and ENTER asks for the next one
+;--------------------------------------------------------------------
+onSpcEnt:
+	cmpb @4(sp),#chSpace
+	bne nextSug
+	mov r0,-(sp)
+	jsr pc,addToSnt
+	tst (sp)+
+	jmp nextWord
+nextSug:
+	cmpb @4(sp),#chCR
+	bne trapRet
+	add #2,r4
+	mov (r4),r4
+	mov r4,-(sp)
+	jsr pc,sugExact
+	tst (sp)+
+	br trapRet
+
+;--------------------------------------------------------------------
+; keyTrap (IOT handler): route each typed character according to
+; the current input mode, and echo it
+;--------------------------------------------------------------------
+keyTrap:
+	cmp sugFound,#1
+	bne chkLine
+	cmp #chBang,@4(sp)
+	bne chkLine
+	jmp showTime
+chkLine:
+	cmp #1,inEntSpc
+	beq onSpcEnt
+	cmp #1,inYesNo
+	beq onYesNo
+	cmp #1,inTyping
+	beq onTyping
+waitPrn:
+	tstb @#tps	; wait for the printer
+	bpl keyTrap
+chkEnter:
+	cmpb @4(sp),#chCR
+	bne notEnter
+	jmp onEnter
+notEnter:
+	cmp #0,entCount
+	bne chkSecIn
+	jmp readLen
+chkSecIn:
+	cmp #1,entCount
+	beq readSec
+chkBksp:
+	cmpb @4(sp),#chBS
+	beq onBksp
+echoChar:
+	movb @4(sp),@#tpb
+trapRet:
+	rti
+
+;--------------------------------------------------------------------
+; noMore: no further suggestions for this word
+;--------------------------------------------------------------------
+noMore:
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	jsr pc,newline
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #7.,r2
+	mov #mSorry,r1
+	jsr pc,printStr
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov wordPtr,-(sp)
+	jsr pc,printWrd
+	tst (sp)+
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #45.,r2
+	mov #mNoMore,r1
+	jsr pc,printStr
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	jmp resume
+
+;--------------------------------------------------------------------
+; onYesNo: answer to "Do you mean '...'? y/n"
+;--------------------------------------------------------------------
+onYesNo:
+	mov #chQuest,@#tpb
+	tstb @#tps	; wait for the printer
+	bpl .-4
+chkYes:
+	cmp #'y,@4(sp)
+	bne onNo
+	mov r0,-(sp)
+	jsr pc,addToSnt
+	jmp nextWord
+onNo:
+	add #2,r4
+	mov (r4),r4
+	mov (r4),r0
+	tst (r4)
+	beq moreErr
+	tstb (r0)
+	beq onNo
+	mov r4,-(sp)
+	mov errCnt,-(sp)
+	jsr pc,sugFuzzy
+	add #4,sp
+moreErr:
+	add #1,errCnt
+	cmp errCnt,X
+	bgt endSugg
+	mov #Dict,-(sp)
+	mov errCnt,-(sp)
+	jsr pc,sugFuzzy
+	add #4,sp
+	br trapRet
+
+;--------------------------------------------------------------------
+; endSugg: choose the message when the suggestions run out
+;--------------------------------------------------------------------
+endSugg:
+	cmp #0,sugFound
+	beq noneHit
+	jmp noMore
+noneHit:
+	jmp noneFnd
+
+;--------------------------------------------------------------------
+; onBksp: backspace
+;--------------------------------------------------------------------
+onBksp:
+	cmp #1,inTyping
+	beq bkspLine
+	br eraseCh
+
+;--------------------------------------------------------------------
+; onTyping: a character typed on the sentence line ('.', SPACE, '!')
+;--------------------------------------------------------------------
+onTyping:
+	cmpb @4(sp),#chPeriod
+	bne notDot
+	jmp finishNL
+notDot:
+	cmpb @4(sp),#chSpace
+	beq endWord
+	cmpb @4(sp),#chBang
+	bne notBang
+	movb #'@,(r3)+	; terminate the word
+	mov #Dict,-(sp)
+	jsr pc,sugExact
+	tst (sp)+
+notBang:
+	cmpb @4(sp),#chBS
+	beq typeDone
+	add #1,lineLen
+	movb @4(sp),(r3)+
+typeDone:
+	jmp waitPrn
+
+;--------------------------------------------------------------------
+; endWord: finish the word, store it in the dictionary list,
+; add it to the sentence and count it
+;--------------------------------------------------------------------
+endWord:
+	movb #'@,(r3)+	; terminate the word
+	jsr pc,addToDct
+	mov wordPtr,-(sp)
+	jsr pc,addToSnt
+	add #-1,wordsLft	; one word fewer to go
+	tst (sp)+
+	jmp nextWord
+bsIgnore:
+	jmp trapRet
+
+;--------------------------------------------------------------------
+; bkspLine: delete a character, but never the prompt itself
+;--------------------------------------------------------------------
+bkspLine:
+	cmp lineLen,#2
+	beq bsIgnore
+	add #-1,lineLen
+	decb r3
+	jmp eraseCh
+
+;--------------------------------------------------------------------
+; Set the processor priority (6, 5 or 0) by editing the PSW
+;--------------------------------------------------------------------
+setPri6:
+	mov (sp),-(sp)
+	mov #300,2(sp)
+	rti
+setPri5:
+	mov (sp),-(sp)
+	mov #240,2(sp)
+	rti
+setPri0:
+	mov (sp),-(sp)
+	mov #0,2(sp)
+	rti
+
+;--------------------------------------------------------------------
+; printWrd: print an @-terminated string
+; In: its address on the stack
+;--------------------------------------------------------------------
+printWrd:
+	mov r0,-(sp)
+	mov 4(sp),r0
+pwLoop:
+	cmpb #'@,(r0)
+	beq pwDone
+	movb (r0)+,@#tpb
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	br pwLoop
+pwDone:
+	mov (sp)+,r0
+	rts pc
+
+;--------------------------------------------------------------------
+; kbdISR: keyboard interrupt, passes the character to keyTrap
+;--------------------------------------------------------------------
+kbdISR:
+	mov #tkb,-(sp)
+	iot	; call keyTrap
+	tst (sp)+
+	inc @#tks	; re-enable the keyboard
+	rti
+
+;--------------------------------------------------------------------
+; eraseCh: erase the last character on the screen
+;--------------------------------------------------------------------
+eraseCh:
+	movb #chBS,@#tpb
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	movb #' ,@#tpb
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	movb #chBS,@#tpb
+	jmp trapRet
+
+;--------------------------------------------------------------------
+; newline: print LF and CR
+;--------------------------------------------------------------------
+newline:
+	movb #chLF,tpb
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	movb #chCR,tpb
+	rts pc
+
+;--------------------------------------------------------------------
+; clockISR: count clock ticks; between seconds, sort the dictionary
+; while the user is typing
+;--------------------------------------------------------------------
+clockISR:
+	cmp #1,timeOver
+	beq clockRet
+	cmp #0,secsLft
+	beq timeUp
+	cmp tickCnt,rate
+	beq decSec
+	add #1,tickCnt
+	cmp #1,inTyping
+	bne clockRet
+	mov #Dict,-(sp)
+	jsr pc,sortDict
+	mov svR1,r1
+	mov svR2,r2
+	mov svR3,r3
+	mov svR4,r4
+	mov svR5,r5
+	tst (sp)+
+clockRet:
+	rti
+
+;--------------------------------------------------------------------
+; decSec: one second has passed
+;--------------------------------------------------------------------
+decSec:
+	cmp #0,secsLft
+	beq chkZero
+	dec secsLft
+	mov #0,tickCnt
+chkZero:
+	cmp #0,secsLft
+	beq timeUp
+	cmp #1,inTyping
+	bne decRet
+	mov #Dict,-(sp)
+	jsr pc,sortDict
+	mov svR1,r1
+	mov svR2,r2
+	mov svR3,r3
+	mov svR4,r4
+	mov svR5,r5
+	tst (sp)+
+decRet:
+	rti
+
+;--------------------------------------------------------------------
+; timeUp: the time limit is over
+;--------------------------------------------------------------------
+timeUp:
+	mov #1,timeOver
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	jsr pc,newline
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	jsr pc,newline
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #17.,r2
+	mov #mTimeUp,r1
+	jsr pc,printStr
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	jmp timeExit
+
+;--------------------------------------------------------------------
+; printSec: print secsLft as a decimal number
+;--------------------------------------------------------------------
+printSec:
+	mov r0,-(sp)
+	mov r1,-(sp)
+	mov r2,-(sp)
+	mov r3,-(sp)
+	mov #digitBuf,r3
+	clr r0
+	clr r1
+	mov #0,r2
+	mov secsLft,r0
+toDigits:
+	mov r0,r1
+	add #1,r2
+	tst r1
+	sxt r0
+	div #10,r0
+	add #'0,r1
+	movb r1,(r3)+
+	tst r0
+	bne toDigits
+outDigit:
+	movb -(r3),@#tpb
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	sob r2,outDigit
+	mov (sp)+,r3
+	mov (sp)+,r2
+	mov (sp)+,r0
+	mov (sp)+,r1
+	rts pc
+
+;--------------------------------------------------------------------
+; sugExact: offer dictionary words that start with the typed prefix
+; In: address of the first node's pointer, on the stack
+; SPACE accepts, ENTER shows the next one
+;--------------------------------------------------------------------
+sugExact:
+	mov r0,-(sp)
+	mov r1,-(sp)
+	mov r2,-(sp)
+	mov r3,-(sp)
+	mov r4,-(sp)
+	clr r2
+	mov 14(sp),r4
+	mov @14(sp),r0
+exLoop:
+	mov wordPtr,r1
+	jsr pc,isPrefix	; r1 = 1 if it matches
+	cmp #1,r1
+	bne exNext
+	mov #1,sugFound
+	jsr pc,newline
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #chPrompt,@#tpb
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #1,inTyping
+	mov #chSpace,@#tpb
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov r0,-(sp)
+	jsr pc,printWrd
+	tst (sp)+
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #1,inEntSpc
+	incb @#tks	; re-enable the keyboard
+	mov (r4),r5
+findAt:
+	cmpb (r5)+,#'@
+	bne findAt
+	add #-2,r5
+exWait:
+	jsr pc,setPri0
+	wait
+	jsr pc,setPri5
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #0,cursorFl
+	mov #chBS,@#tpb
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #chSpace,@#tpb
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #1,cursorFl
+	mov #chBS,@#tpb
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	movb (r5),@#tpb
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	br exWait
+	mov #0,inEntSpc
+exNext:
+	add #2,r4
+	mov (r4),r4
+	mov (r4),r0
+	tst (r4)
+	beq exDone
+	tstb (r0)
+	bne exLoop
+exDone:
+	mov #Dict,-(sp)
+	mov #1,-(sp)
+	mov #1,errCnt
+	cmp errCnt,X
+	ble startFuz
+	cmp #0,sugFound
+	beq noneFnd
+	jmp noMore
+startFuz:
+	mov #Dict,-(sp)
+	mov errCnt,-(sp)
+	jsr pc,sugFuzzy
+	add #4,sp
+exRet:
+	mov (sp)+,r4
+	mov (sp)+,r3
+	mov (sp)+,r2
+	mov (sp)+,r1
+	mov (sp)+,r0
+	rts pc
+
+;--------------------------------------------------------------------
+; noneFnd: no word matched the prefix
+;--------------------------------------------------------------------
+noneFnd:
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	jsr pc,newline
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #7.,r2
+	mov #mSorry2,r1
+	jsr pc,printStr
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov wordPtr,-(sp)
+	jsr pc,printWrd
+	tst (sp)+
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #24.,r2
+	mov #mNotDict,r1
+	jsr pc,printStr
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	jmp resume
+	halt
+
+;--------------------------------------------------------------------
+; finish: print the sentence, say thank you and halt
+;--------------------------------------------------------------------
+finishNL:
+	jsr pc, newline
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	jsr pc, newline
+	tstb @#tps	; wait for the printer
+	bpl .-4
+finish:
+	mov #10.,r2
+	mov #mThanks,r1
+	jsr pc,printStr
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	jsr pc, newline
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #17.,r2
+	mov #mSentIs,r1
+	jsr pc,printStr
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #sentBuf,-(sp)
+	jsr pc,printWrd
+	tst (sp)+
+	mov #chDQuote,tpb	; print the closing quote
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #chPeriod,tpb
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	jsr pc,newline
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #8.,r2
+	mov #mBye,r1
+	jsr pc,printStr
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	halt
+
+;--------------------------------------------------------------------
+; timeExit: print the sentence after a timeout and halt
+;--------------------------------------------------------------------
+timeExit:
+	jsr pc, newline
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #17.,r2
+	mov #mSentIs,r1
+	jsr pc,printStr
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #sentBuf,-(sp)
+	jsr pc,printWrd
+	tst (sp)+
+	mov #chDQuote,tpb	; print the closing quote
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #chPeriod,tpb
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	jsr pc,newline
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #8.,r2
+	mov #mBye,r1
+	jsr pc,printStr
+	halt
+
+;--------------------------------------------------------------------
+; isPrefix: can the prefix start the word with at most N errors?
+; In:  r0 = word, r1 = prefix, r2 = N
+; Out: r1 = 1 (yes) or 0 (no)
+;--------------------------------------------------------------------
+isPrefix:
+	tst -(sp)
+	mov #0,(sp)
+	mov r0,-(sp)
+	mov r1,-(sp)
+	mov r2,-(sp)
+	mov #0,-(sp)
+	jsr pc,matchRec	; recursive call
+preDone:
+	mov #0,r1
+	cmp 10(sp),#1
+	bne preRet
+	mov #1,r1
+preRet:
+	tst (sp)+
+	mov (sp)+,r2
+	tst (sp)+
+	mov (sp)+,r0
+	tst (sp)+
+	rts pc
+
+;--------------------------------------------------------------------
+; matchRec: recursive helper of isPrefix
+; On a mismatch it tries, each costing one error: skip a character of
+; the word, skip one of the prefix, or skip one of both
+;--------------------------------------------------------------------
+matchRec:
+	mov r0,-(sp)
+	mov r1,-(sp)
+	mov r2,-(sp)
+	mov r3,-(sp)
+	mov 20(sp),r0
+	mov 16(sp),r1
+	mov 14(sp),r2
+	mov 12(sp),r3
+	cmp r3,r2
+	bgt retFalse
+	cmpb #'@,(r1)
+	beq preEnd
+	cmpb #'@,(r0)
+	beq  wordEnd
+	cmpb (r0),(r1)
+	bne diffChar
+sameChar:
+	tst -(sp)
+	mov #0,(sp)
+	tstb (r0)+
+	tstb (r1)+
+	mov r0,-(sp)
+	mov r1,-(sp)
+	mov 22(sp),-(sp)
+	mov 22(sp),-(sp)
+	jsr pc,matchRec	; recursive call
+	mov 20(sp),r0
+	mov 16(sp),r1
+	add #10,sp
+	cmp (sp)+,#1
+	bne retFalse
+ret1Same:
+	mov #1,22(sp)
+	mov (sp)+,r3
+	mov (sp)+,r2
+	mov (sp)+,r1
+	mov (sp)+,r0
+	rts pc
+preEnd:
+	cmp 12(sp),14(sp)
+	bgt retFalse
+retTrue:
+	mov #1,22(sp)
+	mov (sp)+,r3
+	mov (sp)+,r2
+	mov (sp)+,r1
+	mov (sp)+,r0
+	rts pc
+retFalse:
+	mov #0,22(sp)
+	mov (sp)+,r3
+	mov (sp)+,r2
+	mov (sp)+,r1
+	mov (sp)+,r0
+	rts pc
+wordEnd:
+	mov #0,-(sp)
+cntRest:
+	cmpb (r1)+,#'@
+	beq restDone
+	add #1,(sp)
+	br cntRest
+restDone:
+	add (sp)+,r3
+	cmp r3,14(sp)
+	bgt retFalse
+	br retTrue
+diffChar:
+	tst -(sp)
+	mov #0,(sp)
+	tstb (r0)+
+	mov r0,-(sp)
+	mov r1,-(sp)
+	mov 22(sp),-(sp)
+	mov 22(sp),-(sp)
+	add #1,(sp)
+	jsr pc,matchRec	; recursive call
+	mov 20(sp),r0
+	mov 16(sp),r1
+	add #10,sp
+	cmp (sp)+,#1
+	bne trySkipP
+	mov #1,22(sp)
+	mov (sp)+,r3
+	mov (sp)+,r2
+	mov (sp)+,r1
+	mov (sp)+,r0
+	rts pc
+trySkipP:
+	tst -(sp)
+	mov #0,(sp)
+	tstb (r1)+
+	mov r0,-(sp)
+	mov r1,-(sp)
+	mov 22(sp),-(sp)
+	mov 22(sp),-(sp)
+	add #1,(sp)
+	jsr pc,matchRec	; recursive call
+	mov 20(sp),r0
+	mov 16(sp),r1
+	add #10,sp
+	cmp (sp)+,#1
+	bne tryRepl
+	mov #1,22(sp)
+	mov (sp)+,r3
+	mov (sp)+,r2
+	mov (sp)+,r1
+	mov (sp)+,r0
+	rts pc
+tryRepl:
+	tst -(sp)
+	mov #0,(sp)
+	tstb (r0)+
+	tstb (r1)+
+	mov r0,-(sp)
+	mov r1,-(sp)
+	mov 22(sp),-(sp)
+	mov 22(sp),-(sp)
+	add #1,(sp)
+	jsr pc,matchRec	; recursive call
+	mov 20(sp),r0
+	mov 16(sp),r1
+	add #10,sp
+	cmp (sp)+,#1
+	bne noMatch
+	mov #1,22(sp)
+	mov (sp)+,r3
+	mov (sp)+,r2
+	mov (sp)+,r1
+	mov (sp)+,r0
+	rts pc
+noMatch:
+	mov (sp)+,r3
+	mov (sp)+,r2
+	mov (sp)+,r1
+	mov (sp)+,r0
+	rts pc
+
+;--------------------------------------------------------------------
+; wordsEq: compare two @-terminated strings (not called at present)
+;--------------------------------------------------------------------
+wordsEq:
+	mov r0,-(sp)
+	mov r1,-(sp)
+	mov 6(sp),r0
+	mov 10(sp),r1
+eqLoop:
+	cmpb (r0),#'@
+	beq eqLen
+	cmpb (r0)+,(r1)+
+	bne eqNo
+	br eqLoop
+eqLen:
+	cmpb (r1),#'@
+	beq eqYes
+	br eqNo
+eqYes:
+	mov #1,12(sp)
+	br eqRet
+eqNo:
+	mov #0,12(sp)
+	br eqRet
+eqRet:
+	mov (sp)+,r0
+	mov (sp)+,r1
+	rts pc
+fzIgnore:
+	jmp trapRet
+
+;--------------------------------------------------------------------
+; sugFuzzy: offer words that match the prefix with 1, 2, ... errors,
+; skipping words already offered. The user answers y/n
+;--------------------------------------------------------------------
+sugFuzzy:
+	movb #'@,(r3)	; terminate the word
+	mov r0,-(sp)
+	mov r1,-(sp)
+	mov r2,-(sp)
+	mov r3,-(sp)
+	mov r4,-(sp)
+	mov 16(sp),r4
+fzLoop:
+	mov 14(sp),r2
+fzCheck:
+	mov (r4),r0
+	mov wordPtr,r1
+	jsr pc,isPrefix	; r1 = 1 if it matches
+	cmp #1,r1
+	bne fzNext
+	mov #0,r2
+	mov (r4),r0
+	mov wordPtr,r1
+	jsr pc,isPrefix	; r1 = 1 if it matches
+	cmp #1,r1
+	beq fzNext
+	mov #1,sugFound
+	jsr pc,newline
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #mDidYou,r1
+	mov #13.,r2
+	jsr pc,printStr
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov r0,-(sp)
+	jsr pc,printWrd
+	tst (sp)+
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #chSQuote,@#tpb
+	tstb @#tps	; wait for the printer
+	bpl .-4.
+	mov #mYesNo,r1
+	mov #4.,r2
+	jsr pc,printStr
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	incb @#tks	; re-enable the keyboard
+	jsr pc,setPri0
+	mov #1,inYesNo
+	mov #0,inEntSpc
+	mov #0,inTyping
+fzWait:
+	jsr pc,setPri0
+	wait
+	jsr pc,setPri5
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #chQuest,@#tpb
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #0,cursorFl
+	mov #chBS,@#tpb
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #chSpace,@#tpb
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #1,cursorFl
+	mov #chBS,@#tpb
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	br fzWait
+	mov #0,inYesNo
+fzNext:
+	add #2,r4
+	mov (r4),r4
+	mov (r4),r0
+	tst (r4)
+	beq fzDeeper
+	tstb (r0)
+	beq fzNext
+	br fzLoop
+fzDeeper:
+	add #1,errCnt
+	cmp errCnt,X
+	ble fzAgain
+	jmp endSugg
+fzAgain:
+	mov #Dict,-(sp)
+	mov errCnt,-(sp)
+	jsr pc,sugFuzzy
+	add #4,sp
+	mov (sp)+,r4
+	mov (sp)+,r3
+	mov (sp)+,r2
+	mov (sp)+,r1
+	mov (sp)+,r0
+	rts pc
+
+;--------------------------------------------------------------------
+; addToDct: link the current word at the first empty node of the list
+;--------------------------------------------------------------------
+addToDct:
+	mov r5,-(sp)
+	mov r1,-(sp)
+	mov r2,-(sp)
+	mov #Dict,r1
+dctLoop:
+	add #2,r1
+	mov (r1),r1
+	cmpb @(r1),#0
+	beq dctApp
+	br dctLoop
+dctApp:
+	mov wordPtr,(r1)
+dctDone:
+	mov (sp)+,r2
+	mov (sp)+,r1
+	mov (sp)+,r5
+	rts pc
+
+;--------------------------------------------------------------------
+; resume: return to typing the current word
+;--------------------------------------------------------------------
+resume:
+	jsr pc,newline
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	jsr pc,newline
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #1,reShow
+	mov #0,inEntSpc
+	mov #0,sugFound
+	mov #0,inYesNo
+	mov #1,inTyping
+	mov wordPtr,r3
+	incb @#tks	; re-enable the keyboard
+	mov wordPtr,r3
+seekAt:
+	cmpb #'@,(r3)+
+	bne seekAt
+	add #-1,r3
+	jmp newLine
+
+;--------------------------------------------------------------------
+; resume2: alternative return to the prompt (not used at present)
+;--------------------------------------------------------------------
+resume2:
+	mov r3,wordPtr
+	incb @#tks	; re-enable the keyboard
+	mov #0,reShow
+	jmp newLine
+
+;--------------------------------------------------------------------
+; showTime: print the time left, then resume typing
+;--------------------------------------------------------------------
+showTime:
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	jsr pc,newline
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #mTimeLft,r1
+	mov #11.,r2
+	jsr pc,printStr
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	jsr pc,printSec
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	mov #mSeconds,r1
+	mov #8.,r2
+	jsr pc,printStr
+	tstb @#tps	; wait for the printer
+	bpl .-4
+	jmp resume
+
+;--------------------------------------------------------------------
+; sortDict: one recursive bubble pass that moves an out-of-place word
+; toward its position by swapping the string pointers of the nodes
+; In: list address, on the stack
+;--------------------------------------------------------------------
+sortDict:
+	mov r1,svR1
+	mov r2,svR2
+	mov r3,svR3
+	mov r4,svR4
+	mov r5,svR5
+	mov #prevStk,r3
+	mov 2(sp),r2
+	cmpb 2(r2),#0
+	beq sortRet
+sortPass:
+	mov 2(r2),r1
+	cmpb @8(r2),#0
+	bne goDeeper
+	br savePrev
+	cmp 2(r1),#0
+	bne goDeeper
+savePrev:
+	add #-2,r3
+	mov (r3),r4
+	add #4,r4
+	add #2,r3
+	mov r4,(r3)
+	add #-2,r3
+chkPair:
+	tst -(sp)
+	mov (r1),-(sp)
+	mov (r2),-(sp)
+	jsr pc,isBigger
+	add #4,sp
+	cmpb (sp),#1
+	bne noSwap
+	add #2,sp
+	br doSwap
+swapBack:
+	rts pc
+goDeeper:
+	mov r2,(r3)
+	add #2, r3
+	add #4,r2
+	jsr pc,sortPass
+	br chkPair
+	rts pc
+noSwap:
+	add #2,sp
+	rts pc
+doSwap:
+	mov (r1),swapTmp
+	mov (r2),(r1)
+	mov swapTmp,(r2)
+	mov (r3),r2
+	mov r2,r5
+	add #4,r5
+	mov r5,r1
+	add #-2, r3
+	br swapBack
+
+;--------------------------------------------------------------------
+; isBigger: compare two @-terminated strings
+; Out (on the stack): 1 if they must be swapped, otherwise 0
+;--------------------------------------------------------------------
+isBigger:
+	mov r2,-(sp)
+	mov r1,-(sp)
+	mov 6(sp),r1
+	mov 10(sp),r2
+cmpLoop:
+	cmpb (r2),#'@
+	beq cmpEnd
+	cmpb (r1),(r2)
+	blt retNo
+	cmpb (r1)+,(r2)+
+	bgt retYes
+	br cmpLoop
+cmpEnd:
+	cmpb (r1),#'@
+	beq retNo
+	br retYes
+retNo:
+	mov #0,12(sp)
+	br cmpRet
+retYes:
+	mov #1,12(sp)
+	br cmpRet
+cmpRet:
+	mov (sp)+,r1
+	mov (sp)+,r2
+	rts pc
+sortRet:
+	rts pc
+.even
+
+;--------------------------------------------------------------------
+; Sort work area and saved registers
+;--------------------------------------------------------------------
+swapTmp:	.word 0	; temporary word for swapping
+.even
+prevStk:	.blkw 50	; stack of previous nodes
+svR1:	.word 0
+svR2:	.word 0
+svR3:	.word 0
+svR4:	.word 0
+svR5:	.word 0
+
+;--------------------------------------------------------------------
+; Messages (their lengths are hard-coded where they are printed)
+;--------------------------------------------------------------------
+mAskLen:	.ascii<Please enter length of the message:>
+mAskSec:	.ascii<Please enter number of seconds to finish the message:>
+mStart:	.ascii<You can start to write your message.>
+mAssist:	.ascii<Don't worry we'll assist you!>
+mMean:	.ascii<Do you mean>
+mSeconds:	.ascii< seconds>
+mSorry:	.ascii<Sorry '>
+mNoMore:	.ascii<' has no other suggestions in our dictionary!>
+mAdded:	.ascii< was added to the message!>
+mSentIs:	.ascii<The message is: ">
+mTimeLft:	.ascii<Time left: >
+mTimeUp:	.ascii<Sorry Time is up!>
+mBye:	.ascii<Bye Bye!>
+.even
+mDidYou:	.ascii<Do you mean '>
+.even
+mYesNo:	.ascii< y/n>
+mSorry2:	.ascii<Sorry '>
+mNotDict:	.ascii<' not in our dictionary!>
+mThanks:	.ascii<Thank you!>
+.even
+
+;--------------------------------------------------------------------
+; Variables
+;--------------------------------------------------------------------
+inYesNo:	.word 0	; 1 = waiting for y / n
+inTyping:	.word 0	; 1 = on the sentence line
+gotDigit:	.word 0	; 1 after the first digit is typed
+wordsLft:	.word 0
+secsLft:	.word 0
+firstWrd:	.word 0	; 1 = no space before the next word
+entCount:	.word 0	; how many times ENTER was pressed
+lineLen:	.word 2	; characters on the line, including "> "
+tickCnt:	.word 0	; clock ticks in the current second
+wordBuf:	.blkw 50
+sentBuf:	.blkw 50
+wordPtr:	.word 0
+digitBuf:	.blkw 2	; digits of the time left
+inEntSpc:	.word 0	; 1 = waiting for SPACE / ENTER
+errCnt:	.word 0
+cursorFl:	.word 0	; cursor blink flag
+sugFound:	.word 0	; 1 = a suggestion was shown
+reShow:	.word 0	; 1 = reprint the current word
+timeOver:	.word 0	; 1 = time is up
+
+
+;-------------------------- DATA -----------------------------
+
+.=torg + 12000
+
+X:				.word 1
+rate: .word 1000.
+Dict:
+node1:		.word str1, node2
+node2:		.word str2, node3
+node3:		.word str3, node4
+node4:		.word str4, node5
+node5:		.word str5, node6
+node6:		.word str6, node7
+node7:		.word str7, node8
+node8:		.word str8, node9
+node9:		.word str9, node10
+node10:	.word str10, 0
+
+str1:			.ascii	<go@>
+str2:			.ascii	<hook@>
+str3:			.ascii	<robe@>
+str4:			.ascii	<room@>
+str5:			.ascii	<rose@>
+.even
+str6:		.blkw 5
+str7:		.blkw 5
+str8:		.blkw 5
+str9:		.blkw 5
+str10:		.blkw 5
+
+ExpectedDict:
+_node1:		.word _str1, _node2
+_node2:		.word _str2, _node3
+_node3:		.word _str3, _node4
+_node4:		.word _str4, _node5
+_node5:		.word _str5, _node6
+_node6:		.word _str6, _node7
+_node7:		.word _str7, _node8
+_node8:		.word _str8, _node9
+_node9:		.word _str9, _node10
+_node10:	.word _str10, 0
+
+_str1:		.ascii	<I@>
+_str2:		.ascii	<a@>
+_str3:		.ascii	<book@>
+_str4:		.ascii	<buy@>
+_str5:		.ascii	<go@>
+_str6:		.ascii	<hook@>
+_str7:		.ascii	<robe@>
+_str8:		.ascii	<room@>
+_str9:		.ascii	<rose@>
+_str10:		.ascii	<should@>
